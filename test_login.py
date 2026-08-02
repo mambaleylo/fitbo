@@ -3,6 +3,17 @@
 """
 Мониторинг расписания врача Ковтик (specialist_id=1) в LuxEstetic MIS +
 интерактивный календарь в Telegram.
+
+Файлы:
+  credentials.txt  - строка 1: логин, строка 2: пароль (в МИС)
+  telegram.txt     - строка 1: токен бота, строки 2+: chat_id получателей
+Состояние: /app/data/state.json (переживает перезапуски).
+
+Защита от ложных срабатываний:
+  Запись считается по-настоящему пропавшей/отменённой только если она
+  отсутствует ДВА раза подряд (т.е. на двух проверках подряд, между которыми
+  POLL_INTERVAL секунд). Один разовый сбой сайта (например пустая страница
+  из-за слетевшей сессии) не вызовет ложное уведомление "все записи отменены".
 """
 
 import os
@@ -20,7 +31,7 @@ BASE_URL = "https://luxestetic.mis.aibolit.by"
 LOGIN_URL = f"{BASE_URL}/index.php"
 SPECIALIST_ID = 1  # Ковтик
 DAYS_AHEAD = 30
-POLL_INTERVAL = 90  # секунд между проверками расписания
+POLL_INTERVAL = 300  # секунд между проверками расписания (5 минут)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 RESULT_PATH = os.path.join(SCRIPT_DIR, "result.txt")
@@ -53,17 +64,6 @@ def read_two_lines(candidates):
     return None, None, None
 
 
-CRED_CANDIDATES = [
-    os.path.join(SCRIPT_DIR, "credentials.txt"),
-    "/app/credentials.txt",
-    "credentials.txt",
-]
-TG_CANDIDATES = [
-    os.path.join(SCRIPT_DIR, "telegram.txt"),
-    "/app/telegram.txt",
-    "telegram.txt",
-]
-
 def read_telegram_config(candidates):
     for path in candidates:
         if os.path.isfile(path):
@@ -75,6 +75,17 @@ def read_telegram_config(candidates):
                 return token, chat_ids, path
     return None, [], None
 
+
+CRED_CANDIDATES = [
+    os.path.join(SCRIPT_DIR, "credentials.txt"),
+    "/app/credentials.txt",
+    "credentials.txt",
+]
+TG_CANDIDATES = [
+    os.path.join(SCRIPT_DIR, "telegram.txt"),
+    "/app/telegram.txt",
+    "telegram.txt",
+]
 
 USERNAME, PASSWORD, cred_path = read_two_lines(CRED_CANDIDATES)
 TG_TOKEN, TG_CHAT_IDS, tg_path = read_telegram_config(TG_CANDIDATES)
@@ -91,7 +102,6 @@ log(f"✅ Учётные данные МИС из: {cred_path}")
 log(f"✅ Telegram-конфиг из: {tg_path}, получателей: {len(TG_CHAT_IDS)}")
 
 TG_CHAT_IDS_SET = set(str(c) for c in TG_CHAT_IDS)
-
 TG_API = f"https://api.telegram.org/bot{TG_TOKEN}"
 
 data_lock = threading.Lock()
@@ -103,6 +113,8 @@ session.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
 })
 
+
+# ---------- Telegram API ----------
 
 def tg_call(method: str, payload: dict, timeout: int = 20):
     try:
@@ -132,6 +144,8 @@ def answer_callback(callback_query_id, text: str = None):
     tg_call("answerCallbackQuery", payload)
 
 
+# ---------- Логин и парсинг МИС ----------
+
 def login() -> bool:
     session.get(LOGIN_URL, timeout=20)
     resp = session.post(
@@ -147,7 +161,7 @@ def login() -> bool:
 
 BOOK_RE = re.compile(
     r"onclick='regManipul\(\"(?P<date>[\d-]+)\",\"(?P<time>[\d:]+)\",1\).*?"
-    r"<b>(?P<name>[^<]+)</b>\s*\((?P<birth>[^,]*),\s*тел\.(?P<phone>[^,]*),\s*\)"
+    r"<b>(?P<name>[^<]+)</b>\s*\((?P<birth>[^,]*),\s*(?:тел\.(?P<phone>[^,]*),\s*)?\)"
     r"(?:\s*,\s*карта\s*(?P<card>\d+))?"
     r".*?</td>\s*<td[^>]*>(?P<services>.*?)</td>\s*<td[^>]*>(?P<note>.*?)</td>\s*<td class='link_td'>"
     r".*?visitedit\.php\?specialist_id=\d+&date=[\d.]+&id=(?P<id>\d+)&patient_id=(?P<pid>\d+)",
@@ -161,7 +175,14 @@ def clean_html_text(s: str) -> str:
     return TAG_RE.sub(" ", s or "").strip()
 
 
+class FetchFailure(Exception):
+    """Страница не отдала ожидаемых данных - вероятно сбой сайта/сессии.
+    Такие проверки НЕ засчитываются в подтверждение отмены записей."""
+    pass
+
+
 def fetch_appointments() -> dict:
+    """Возвращает {record_id: {date, time, name, phone, card, note, cancelled}}"""
     today = date.today()
     end = today + timedelta(days=DAYS_AHEAD)
     d1 = today.strftime("%d.%m.%Y")
@@ -174,6 +195,17 @@ def fetch_appointments() -> dict:
     resp = session.get(url, timeout=30)
     resp.encoding = "windows-1251"
     html = resp.text
+
+    # ---- Sanity-проверки: убеждаемся, что это реально страница расписания,
+    # а не форма логина / ошибка / пустышка из-за сбоя сайта или сессии ----
+    if resp.status_code != 200:
+        raise FetchFailure(f"HTTP статус {resp.status_code}")
+    if 'name="pass"' in html:
+        raise FetchFailure("Сессия слетела - показана форма логина вместо расписания")
+    if "Услуги (кол" not in html and 'id="base"' not in html:
+        raise FetchFailure("На странице не найдена ожидаемая структура таблицы расписания")
+    if len(html) < 5000:
+        raise FetchFailure(f"Подозрительно короткая страница ({len(html)} симв.)")
 
     tr_blocks = re.findall(r"<tr[^>]*>.*?</tr>", html, re.S)
 
@@ -199,7 +231,7 @@ def fetch_appointments() -> dict:
                 "date": date_human,
                 "time": m.group("time"),
                 "name": m.group("name").strip(),
-                "phone": m.group("phone").strip(),
+                "phone": (m.group("phone") or "—").strip(),
                 "card": m.group("card") or "—",
                 "note": note,
                 "cancelled": cancelled,
@@ -209,12 +241,12 @@ def fetch_appointments() -> dict:
             if len(vcl_unmatched_samples) < 5:
                 vcl_unmatched_samples.append(block[:800])
 
-    log(f"Диагностика: строк class='vcl' (занятые слоты) всего {vcl_count}, "
+    log(f"Диагностика: строк занятых слотов всего {vcl_count}, "
         f"успешно распознано {len(appointments)}.")
     if vcl_unmatched_samples:
-        log(f"Не распознано {len(vcl_unmatched_samples)} примеров занятых строк (покажу для разбора):")
+        log(f"Не распознано {len(vcl_unmatched_samples)} примеров занятых строк:")
         for i, s in enumerate(vcl_unmatched_samples):
-            log(f"--- НЕРАСПОЗНАННЫЙ ОБРАЗЕЦ {i+1} ---")
+            log(f"--- НЕРАСПОЗНАННЫЙ ОБРАЗЕЦ {i + 1} ---")
             log(s)
             log("--- КОНЕЦ ОБРАЗЦА ---")
 
@@ -222,18 +254,23 @@ def fetch_appointments() -> dict:
 
 
 def load_state() -> dict:
+    """Возвращает {'active': {...}, 'pending': {...}}"""
     if os.path.isfile(STATE_PATH):
         try:
             with open(STATE_PATH, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+            if "active" in data:
+                return {"active": data.get("active", {}), "pending": data.get("pending", {})}
+            # старый формат (плоский словарь) - считаем всё активным
+            return {"active": data, "pending": {}}
         except Exception as e:
             log(f"⚠️ Не удалось прочитать state.json: {e}")
-    return {}
+    return {"active": {}, "pending": {}}
 
 
-def save_state(state: dict):
+def save_state(active: dict, pending: dict):
     with open(STATE_PATH, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+        json.dump({"active": active, "pending": pending}, f, ensure_ascii=False, indent=2)
 
 
 def format_appt(a: dict) -> str:
@@ -241,13 +278,14 @@ def format_appt(a: dict) -> str:
 
 
 def parse_human_date(s: str):
-    """dd.mm.yyyy -> date object, либо None если не смогли распарсить."""
     try:
         d, m, y = s.split(".")
         return date(int(y), int(m), int(d))
     except Exception:
         return None
 
+
+# ---------- Календарь ----------
 
 def build_calendar_keyboard():
     with data_lock:
@@ -266,7 +304,6 @@ def build_calendar_keyboard():
         d_human = d.strftime("%d.%m.%Y")
         d_iso = d.strftime("%Y-%m-%d")
         count = dates_with_appts.get(d_human, 0)
-        # компактный label: только число дня (+месяц мелко только 1 и 15 числа, чтобы не потеряться)
         if d.day == 1 or i == 0:
             label_num = f"{d.day}/{d.month}"
         else:
@@ -301,77 +338,103 @@ def day_details_text(d_iso: str) -> str:
     return "\n".join(lines)
 
 
+# ---------- Основная логика сравнения (с защитой от ложных отмен) ----------
+
 def run_check(first_run: bool):
     all_current = fetch_appointments()
-    previous_raw = load_state()
-
-    # Активные - это те, что реально показываются как актуальный приём
-    # (без пометки "отмен..." в примечании).
     active_current = {rid: a for rid, a in all_current.items() if not a.get("cancelled")}
     cancelled_now = {rid: a for rid, a in all_current.items() if a.get("cancelled")}
 
-    with data_lock:
-        latest_appointments.clear()
-        latest_appointments.update(active_current)
-    appointments_ready.set()
-
+    state = load_state()
     today = date.today()
 
-    # Отбрасываем из "предыдущего" состояния записи, которые уже в прошлом -
-    # они законно выпадают из окна date1=today..+30 при смене дня,
-    # и это НЕ отмена записи, а естественное истечение даты.
-    previous = {}
-    for rid, a in previous_raw.items():
-        d = parse_human_date(a["date"])
-        if d is None or d >= today:
-            previous[rid] = a
+    def drop_stale(d):
+        result = {}
+        for rid, a in d.items():
+            dd = parse_human_date(a["date"])
+            if dd is None or dd >= today:
+                result[rid] = a
+        return result
 
-    new_ids = set(active_current) - set(previous)
-    # физически пропавшие строки - но не те, что мы уже обработаем как "отменено по примечанию"
-    removed_ids = set(previous) - set(active_current) - set(cancelled_now)
-    # были активны раньше, сейчас помечены "отменено" в примечании
-    cancelled_by_note_ids = set(previous) & set(cancelled_now)
+    prev_active = drop_stale(state.get("active", {}))
+    prev_pending = drop_stale(state.get("pending", {}))
 
-    stale_count = len(previous_raw) - len(previous)
-    if stale_count:
-        log(f"Отброшено {stale_count} устаревших (прошедших) записей из старого состояния.")
-
-    log(f"Проверка: активных сейчас {len(active_current)}, "
-        f"новых {len(new_ids)}, пропавших {len(removed_ids)}, "
-        f"отменено по примечанию {len(cancelled_by_note_ids)}")
-
-    if not first_run:
-        for rid in sorted(new_ids, key=lambda r: (active_current[r]["date"], active_current[r]["time"])):
-            a = active_current[rid]
-            send_telegram(f"🆕 Новая запись к Ковтик А.С.:\n{format_appt(a)}")
-        for rid in sorted(removed_ids, key=lambda r: (previous[r]["date"], previous[r]["time"])):
-            a = previous[rid]
-            send_telegram(f"❌ Запись отменена/удалена у Ковтик А.С.:\n{format_appt(a)}")
-        for rid in sorted(cancelled_by_note_ids, key=lambda r: (cancelled_now[r]["date"], cancelled_now[r]["time"])):
-            a = cancelled_now[rid]
-            note = a.get("note") or ""
-            send_telegram(
-                f"🚫 Запись отменена (по примечанию) у Ковтик А.С.:\n"
-                f"{format_appt(a)}\nПримечание: {note}"
-            )
-    else:
+    if first_run:
+        with data_lock:
+            latest_appointments.clear()
+            latest_appointments.update(active_current)
+        appointments_ready.set()
         log(f"Первый запуск: сохраняю базовое состояние ({len(active_current)} активных записей) без уведомлений.")
-
-    save_state(active_current)
-
-
-def monitor_loop():
-    if not login():
-        log("❌ Логин не пройден, останавливаю мониторинг.")
+        save_state(active_current, {})
         return
 
-    log("✅ Логин пройден. Запускаю цикл мониторинга.")
-    first_run = not os.path.isfile(STATE_PATH)
+    # Новые записи: появились сейчас, не были ни активны, ни "под подозрением"
+    new_ids = set(active_current) - set(prev_active) - set(prev_pending)
 
+    # Записи, которые пропали из выдачи сейчас (и не отмечены explicit-отменой)
+    missing_now = set(prev_active) - set(active_current) - set(cancelled_now)
+
+    # Уже были "под подозрением" на прошлой проверке и пропали снова -> подтверждённая отмена
+    confirmed_removed_ids = set(prev_pending) & missing_now
+    # Пропали первый раз - пока не уведомляем, только берём "под подозрение"
+    newly_pending_ids = missing_now - set(prev_pending)
+
+    # Явная отмена по примечанию (текст "отмен...") - подтверждаем сразу, без debounce
+    cancelled_by_note_ids = (set(prev_active) | set(prev_pending)) & set(cancelled_now)
+
+    # Собираем новое состояние
+    final_active = dict(active_current)
+    final_pending = {rid: prev_active[rid] for rid in newly_pending_ids}
+
+    # Для отображения в календаре - показываем активные + те, что под подозрением
+    # (чтобы одиночный сбой сайта не "стёр" записи из календаря раньше времени)
+    display_appointments = dict(final_pending)
+    display_appointments.update(final_active)
+
+    with data_lock:
+        latest_appointments.clear()
+        latest_appointments.update(display_appointments)
+    appointments_ready.set()
+
+    if newly_pending_ids:
+        log(f"⚠️ {len(newly_pending_ids)} записей пропали из выдачи впервые - "
+            f"жду подтверждения на следующей проверке, уведомление пока НЕ шлю.")
+
+    log(f"Проверка: активных {len(final_active)}, под подозрением {len(final_pending)}, "
+        f"новых {len(new_ids)}, подтверждённо пропавших {len(confirmed_removed_ids)}, "
+        f"отменено по примечанию {len(cancelled_by_note_ids)}")
+
+    for rid in sorted(new_ids, key=lambda r: (active_current[r]["date"], active_current[r]["time"])):
+        a = active_current[rid]
+        send_telegram(f"🆕 Новая запись к Ковтик А.С.:\n{format_appt(a)}")
+
+    for rid in sorted(confirmed_removed_ids, key=lambda r: (prev_pending[r]["date"], prev_pending[r]["time"])):
+        a = prev_pending[rid]
+        send_telegram(f"❌ Запись отменена/удалена у Ковтик А.С.:\n{format_appt(a)}")
+
+    for rid in sorted(cancelled_by_note_ids, key=lambda r: (cancelled_now[r]["date"], cancelled_now[r]["time"])):
+        a = cancelled_now[rid]
+        note = a.get("note") or ""
+        send_telegram(
+            f"🚫 Запись отменена (по примечанию) у Ковтик А.С.:\n"
+            f"{format_appt(a)}\nПримечание: {note}"
+        )
+
+    save_state(final_active, final_pending)
+
+
+def monitor_loop_after_first():
+    time.sleep(POLL_INTERVAL)
     while True:
         try:
-            run_check(first_run)
-            first_run = False
+            run_check(first_run=False)
+        except FetchFailure as e:
+            log(f"⚠️ Сбой при загрузке расписания (не в счёт отмен): {e}. "
+                f"Состояние не меняю, пробую перелогиниться.")
+            try:
+                login()
+            except Exception:
+                pass
         except requests.exceptions.RequestException as e:
             log(f"⚠️ Сетевая ошибка: {e}. Перелогиниваюсь через 30 сек.")
             time.sleep(30)
@@ -382,9 +445,10 @@ def monitor_loop():
         except Exception as e:
             log(f"⚠️ Неожиданная ошибка в мониторинге: {e}")
             log(traceback.format_exc()[-1500:])
-
         time.sleep(POLL_INTERVAL)
 
+
+# ---------- Обработка команд Telegram ----------
 
 def load_offset():
     if os.path.isfile(OFFSET_PATH):
@@ -469,12 +533,16 @@ def handle_update(update: dict):
 
 
 def main():
-    # Первая загрузка расписания синхронно, чтобы календарь сразу был готов
     if login():
         try:
-            run_check(first_run=not os.path.isfile(STATE_PATH))
+            state = load_state()
+            first_run = not (state.get("active") or state.get("pending"))
+            run_check(first_run=first_run)
+        except FetchFailure as e:
+            log(f"⚠️ Сбой при первой загрузке расписания: {e}. Первая проверка повторится в фоновом цикле.")
         except Exception as e:
             log(f"⚠️ Ошибка первой загрузки: {e}")
+            log(traceback.format_exc()[-1500:])
     else:
         log("❌ Логин не пройден при первом запуске.")
 
@@ -485,25 +553,6 @@ def main():
 
     while True:
         time.sleep(3600)
-
-
-def monitor_loop_after_first():
-    # ждём POLL_INTERVAL перед следующей проверкой, т.к. первая уже сделана в main()
-    time.sleep(POLL_INTERVAL)
-    while True:
-        try:
-            run_check(first_run=False)
-        except requests.exceptions.RequestException as e:
-            log(f"⚠️ Сетевая ошибка: {e}. Перелогиниваюсь через 30 сек.")
-            time.sleep(30)
-            try:
-                login()
-            except Exception:
-                pass
-        except Exception as e:
-            log(f"⚠️ Неожиданная ошибка в мониторинге: {e}")
-            log(traceback.format_exc()[-1500:])
-        time.sleep(POLL_INTERVAL)
 
 
 if __name__ == "__main__":
